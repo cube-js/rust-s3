@@ -17,8 +17,8 @@ path = "src/lib.rs"
 [dependencies]
 async-std = { version = "1", optional = true }
 async-trait = "0.1"
-attohttpc = { version = "0.19", optional = true, default-features = false }
-aws-creds = { path = "../aws-creds" }
+attohttpc = { version = "0.28", optional = true, default-features = false }
+aws-creds = { path = "../aws-creds", default-features = false }
 aws-region = { version = "0.25.4" }
 base64 = "0.13"
 cfg-if = "1"
@@ -27,12 +27,12 @@ futures-io = { version = "0.3", optional = true }
 futures-util = { version = "0.3", optional = true, features = ["io"] }
 hex = "0.4"
 hmac = "0.12"
-http = "0.2"
+http = "1"
 log = "0.4"
 maybe-async = { version = "0.2" }
 md5 = "0.7"
 percent-encoding = "2"
-reqwest = { version = "0.11", default-features = false, features = [
+reqwest = { version = "0.12.9", default-features = false, features = [
     "json",
     "stream",
 ], optional = true }
@@ -54,14 +54,23 @@ minidom = { version = "0.15", optional = true }
 block_on_proc = { version = "0.2", optional = true }
 
 [features]
-with-tokio = ["reqwest", "tokio", "tokio/fs", "tokio-stream"]
-with-async-std = ["async-std", "surf", "futures-io", "futures-util"]
-sync = ["attohttpc", "maybe-async/is_sync"]
+with-tokio = ["reqwest", "tokio", "tokio/fs", "tokio-stream", "aws-creds/http-credentials"]
+with-async-std = ["async-std", "surf", "futures-io", "futures-util", "aws-creds/native-tls"]
+sync = ["attohttpc", "maybe-async/is_sync", "aws-creds/http-credentials"]
 default = ["tags", "tokio-native-tls", "fail-on-err"]
 no-verify-ssl = []
 fail-on-err = []
 tokio-native-tls = ["with-tokio", "reqwest/native-tls", "aws-creds/native-tls"]
 tokio-rustls-tls = ["with-tokio", "reqwest/rustls-tls", "aws-creds/rustls-tls"]
+# rustls without a bundled crypto provider: the application installs one
+# (e.g. aws-lc-rs) as the process default before the first request.
+# Trusts the system root store like native-tls does, so S3-compatible
+# endpoints behind a private CA keep working.
+tokio-rustls-tls-no-provider = [
+    "with-tokio",
+    "reqwest/rustls-tls-native-roots-no-provider",
+    "aws-creds/rustls-tls",
+]
 sync-native-tls = ["sync", "aws-creds/native-tls", "attohttpc/tls"]
 sync-rustls-tls = ["sync", "aws-creds/rustls-tls", "attohttpc/tls-rustls"]
 blocking = ["block_on_proc", "tokio/rt", "tokio/rt-multi-thread"]
