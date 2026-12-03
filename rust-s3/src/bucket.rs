@@ -100,6 +100,13 @@ pub struct Bucket {
     listobjects_v2: bool,
 }
 
+/// S3 can answer CompleteMultipartUpload with 200 and an `<Error>` body, so the status alone does
+/// not prove the object was assembled.
+fn complete_multipart_upload_failed(response_data: &ResponseData) -> bool {
+    response_data.status_code() >= 300
+        || std::str::from_utf8(response_data.bytes()).map_or(false, |body| body.contains("<Error>"))
+}
+
 fn validate_expiry(expiry_secs: u32) -> Result<(), S3Error> {
     if 604800 < expiry_secs {
         return Err(S3Error::MaxExpiry(expiry_secs));
@@ -1024,10 +1031,12 @@ impl Bucket {
             data,
         };
         let complete_request = RequestImpl::new(self, &path, complete);
-        let _respose_data = complete_request.response_data(false).await?;
-        // let response = std::str::from_utf8(data.as_slice())?;
+        let complete_response = complete_request.response_data(false).await?;
+        if complete_multipart_upload_failed(&complete_response) {
+            return Err(error_from_response_data(complete_response)?);
+        }
 
-        Ok(response_data.status_code())
+        Ok(complete_response.status_code())
     }
 
     #[maybe_async::sync_impl]
@@ -1098,8 +1107,10 @@ impl Bucket {
                         data,
                     };
                     let complete_request = RequestImpl::new(self, &path, complete);
-                    let _response_data = complete_request.response_data(false)?;
-                    // let response = std::str::from_utf8(data.as_slice())?;
+                    let complete_response = complete_request.response_data(false)?;
+                    if complete_multipart_upload_failed(&complete_response) {
+                        return Err(error_from_response_data(complete_response)?);
+                    }
                 }
                 break;
             } else {
@@ -1976,6 +1987,26 @@ mod test {
 
     fn init() {
         let _ = env_logger::builder().is_test(true).try_init();
+    }
+
+    #[test]
+    fn complete_multipart_upload_failure_is_detected() {
+        use super::complete_multipart_upload_failed;
+        use crate::request_trait::ResponseData;
+
+        let ok = br#"<CompleteMultipartUploadResult><Key>k</Key></CompleteMultipartUploadResult>"#;
+        assert!(!complete_multipart_upload_failed(&ResponseData::new(
+            ok.to_vec(),
+            200
+        )));
+        assert!(complete_multipart_upload_failed(&ResponseData::new(
+            b"<Error><Code>InternalError</Code></Error>".to_vec(),
+            200
+        )));
+        assert!(complete_multipart_upload_failed(&ResponseData::new(
+            Vec::new(),
+            503
+        )));
     }
 
     fn test_aws_credentials() -> Credentials {
