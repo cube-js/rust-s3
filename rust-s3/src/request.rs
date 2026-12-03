@@ -11,7 +11,54 @@ use crate::command::HttpMethod;
 use crate::error::S3Error;
 use crate::request_trait::{Request, ResponseData};
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tokio_stream::StreamExt;
+
+/// S3 closes idle keep-alive connections after about 20 seconds; dropping them earlier keeps a
+/// request from being sent on a connection the server is closing.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One pooled client per request timeout, so requests reuse connections instead of each opening
+/// a new TCP + TLS connection. The pool is tied to the tokio runtime that opened a connection.
+fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
+    static CLIENTS: OnceLock<Mutex<HashMap<Option<Duration>, Client>>> = OnceLock::new();
+    let mut clients = CLIENTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = clients.get(&timeout) {
+        return Ok(client.clone());
+    }
+
+    let mut client_builder = Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT);
+    if let Some(timeout) = timeout {
+        client_builder = client_builder.timeout(timeout)
+    }
+
+    if cfg!(feature = "no-verify-ssl") {
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "tokio-native-tls")]
+            {
+                client_builder = client_builder.danger_accept_invalid_hostnames(true);
+            }
+
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(any(feature = "tokio-native-tls", feature = "tokio-rustls-tls"))]
+            {
+                client_builder = client_builder.danger_accept_invalid_certs(true);
+            }
+
+        }
+    }
+
+    let client = client_builder.build()?;
+    clients.insert(timeout, client.clone());
+    Ok(client)
+}
 
 // Temporary structure for making a request
 pub struct Reqwest<'a> {
@@ -50,30 +97,7 @@ impl<'a> Request for Reqwest<'a> {
             Err(e) => return Err(e),
         };
 
-        let mut client_builder = Client::builder();
-        if let Some(timeout) = self.bucket.request_timeout {
-            client_builder = client_builder.timeout(timeout)
-        }
-
-        if cfg!(feature = "no-verify-ssl") {
-            cfg_if::cfg_if! {
-                if #[cfg(feature = "tokio-native-tls")]
-                {
-                    client_builder = client_builder.danger_accept_invalid_hostnames(true);
-                }
-
-            }
-
-            cfg_if::cfg_if! {
-                if #[cfg(any(feature = "tokio-native-tls", feature = "tokio-rustls-tls"))]
-                {
-                    client_builder = client_builder.danger_accept_invalid_certs(true);
-                }
-
-            }
-        }
-
-        let client = client_builder.build()?;
+        let client = shared_client(self.bucket.request_timeout)?;
 
         let method = match self.command.http_verb() {
             HttpMethod::Delete => reqwest::Method::DELETE,
