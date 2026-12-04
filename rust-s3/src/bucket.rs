@@ -975,34 +975,49 @@ impl Bucket {
         let msg: InitiateMultipartUploadResponse =
             serde_xml::from_str(std::str::from_utf8(response_data.bytes())?)?;
         let path = msg.key;
-        let upload_id = &msg.upload_id;
+        let upload_id = msg.upload_id;
 
+        let result = self
+            .upload_parts_and_complete(reader, &path, &upload_id, first_chunk, content_type)
+            .await;
+        if result.is_err() {
+            // An unfinished upload keeps its parts stored (and billed) until it is aborted.
+            if let Err(e) = self.abort_upload(&path, &upload_id).await {
+                log::warn!(
+                    "Failed to abort multipart upload {} of {}: {}",
+                    upload_id,
+                    path,
+                    e
+                );
+            }
+        }
+        result
+    }
+
+    #[maybe_async::async_impl]
+    async fn upload_parts_and_complete<R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut R,
+        path: &str,
+        upload_id: &str,
+        first_chunk: Vec<u8>,
+        content_type: &str,
+    ) -> Result<u16, S3Error> {
         let mut part_number: u32 = 0;
         let mut etags = Vec::new();
 
         let mut chunk = first_chunk;
         loop {
-            // Upload this chunk
             part_number += 1;
             let command = Command::PutObject {
-                // part_number,
                 content: &chunk,
-                multipart: Some(Multipart::new(part_number, upload_id)), // upload_id: &msg.upload_id,
+                multipart: Some(Multipart::new(part_number, upload_id)),
                 content_type,
             };
-            let request = RequestImpl::new(self, &path, command);
+            let request = RequestImpl::new(self, path, command);
             let response_data = request.response_data(true).await?;
-
             if !(200..300).contains(&response_data.status_code()) {
-                // if chunk upload failed - abort the upload
-                match self.abort_upload(&path, upload_id).await {
-                    Ok(_) => {
-                        return Err(error_from_response_data(response_data)?);
-                    }
-                    Err(error) => {
-                        return Err(error);
-                    }
-                }
+                return Err(error_from_response_data(response_data)?);
             }
 
             let etag = std::str::from_utf8(response_data.bytes())?;
@@ -1026,11 +1041,8 @@ impl Bucket {
             })
             .collect::<Vec<Part>>();
         let data = CompleteMultipartUploadData { parts: inner_data };
-        let complete = Command::CompleteMultipartUpload {
-            upload_id: &msg.upload_id,
-            data,
-        };
-        let complete_request = RequestImpl::new(self, &path, complete);
+        let complete = Command::CompleteMultipartUpload { upload_id, data };
+        let complete_request = RequestImpl::new(self, path, complete);
         let complete_response = complete_request.response_data(false).await?;
         if complete_multipart_upload_failed(&complete_response) {
             return Err(error_from_response_data(complete_response)?);
@@ -1109,6 +1121,7 @@ impl Bucket {
                     let complete_request = RequestImpl::new(self, &path, complete);
                     let complete_response = complete_request.response_data(false)?;
                     if complete_multipart_upload_failed(&complete_response) {
+                        self.abort_upload(&path, upload_id)?;
                         return Err(error_from_response_data(complete_response)?);
                     }
                 }
@@ -2001,6 +2014,11 @@ mod test {
         )));
         assert!(complete_multipart_upload_failed(&ResponseData::new(
             b"<Error><Code>InternalError</Code></Error>".to_vec(),
+            200
+        )));
+        assert!(complete_multipart_upload_failed(&ResponseData::new(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n   \n<Error><Code>InternalError</Code></Error>"
+                .to_vec(),
             200
         )));
         assert!(complete_multipart_upload_failed(&ResponseData::new(

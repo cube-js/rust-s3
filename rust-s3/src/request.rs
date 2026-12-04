@@ -21,7 +21,8 @@ use tokio_stream::StreamExt;
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One pooled client per request timeout, so requests reuse connections instead of each opening
-/// a new TCP + TLS connection. The pool is tied to the tokio runtime that opened a connection.
+/// a new TCP + TLS connection. The pool is tied to the tokio runtime that opened a connection, so
+/// the `blocking` API, which builds a runtime per call, gets no reuse.
 fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
     static CLIENTS: OnceLock<Mutex<HashMap<Option<Duration>, Client>>> = OnceLock::new();
     let mut clients = CLIENTS
@@ -58,6 +59,19 @@ fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
     let client = client_builder.build()?;
     clients.insert(timeout, client.clone());
     Ok(client)
+}
+
+/// The server closed a pooled connection before answering, which the idle timeout cannot
+/// rule out. Every S3 request sent here is idempotent, so resending it once is safe.
+fn closed_before_response(error: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = source {
+        if let Some(e) = e.downcast_ref::<hyper::Error>() {
+            return e.is_incomplete_message();
+        }
+        source = e.source();
+    }
+    false
 }
 
 // Temporary structure for making a request
@@ -107,12 +121,22 @@ impl<'a> Request for Reqwest<'a> {
             HttpMethod::Head => reqwest::Method::HEAD,
         };
 
-        let request = client
-            .request(method, self.url().as_str())
-            .headers(headers)
-            .body(self.request_body());
-
-        let response = request.send().await?;
+        let url = self.url();
+        let body = hyper::body::Bytes::from(self.request_body());
+        let mut retried = false;
+        let response = loop {
+            let request = client
+                .request(method.clone(), url.as_str())
+                .headers(headers.clone())
+                .body(body.clone());
+            match request.send().await {
+                Err(e) if !retried && closed_before_response(&e) => {
+                    log::debug!("Retrying {} {} on a closed pooled connection", method, url);
+                    retried = true;
+                }
+                result => break result?,
+            }
+        };
 
         if cfg!(feature = "fail-on-err") && !response.status().is_success() {
             let status = response.status().as_u16();
