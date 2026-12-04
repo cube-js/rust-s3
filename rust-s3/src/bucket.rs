@@ -1121,7 +1121,14 @@ impl Bucket {
                     let complete_request = RequestImpl::new(self, &path, complete);
                     let complete_response = complete_request.response_data(false)?;
                     if complete_multipart_upload_failed(&complete_response) {
-                        self.abort_upload(&path, upload_id)?;
+                        if let Err(e) = self.abort_upload(&path, upload_id) {
+                            log::warn!(
+                                "Failed to abort multipart upload {} of {}: {}",
+                                upload_id,
+                                path,
+                                e
+                            );
+                        }
                         return Err(error_from_response_data(complete_response)?);
                     }
                 }

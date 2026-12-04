@@ -62,7 +62,8 @@ fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
 }
 
 /// The server closed a pooled connection before answering, which the idle timeout cannot
-/// rule out. Every S3 request sent here is idempotent, so resending it once is safe.
+/// rule out. Resending once is safe: a duplicate InitiateMultipartUpload only leaves an empty
+/// upload behind, and every other request sent here is idempotent.
 fn closed_before_response(error: &reqwest::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(e) = source {
