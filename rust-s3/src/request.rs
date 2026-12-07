@@ -11,10 +11,9 @@ use crate::command::HttpMethod;
 use crate::error::S3Error;
 use crate::request_trait::{Request, ResponseData};
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio_stream::StreamExt;
 
 /// S3 closes idle keep-alive connections after about 20 seconds; dropping them earlier keeps a
@@ -24,7 +23,9 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 static REUSE_HTTP_CLIENT: AtomicBool = AtomicBool::new(false);
 
 /// Makes every request of the process share pooled connections instead of opening a new TCP +
-/// TLS connection each. Off by default.
+/// TLS connection each. Off by default. A pooled connection is driven by the tokio runtime that
+/// opened it, so enable this only when all requests run on one long-lived runtime: with the
+/// `blocking` API or concurrent runtimes a request fails once the other runtime shuts down.
 pub fn set_http_client_reuse(enabled: bool) {
     REUSE_HTTP_CLIENT.store(enabled, Ordering::Relaxed);
 }
@@ -33,41 +34,26 @@ fn http_client_reuse() -> bool {
     REUSE_HTTP_CLIENT.load(Ordering::Relaxed)
 }
 
-fn client(timeout: Option<Duration>) -> Result<Client, S3Error> {
+fn client() -> Result<Client, S3Error> {
     if http_client_reuse() {
-        shared_client(timeout)
+        shared_client()
     } else {
-        build_client(Client::builder(), timeout)
+        build_client(Client::builder())
     }
 }
 
-/// One pooled client per request timeout. The pool is tied to the tokio runtime that opened a
-/// connection, so the `blocking` API, which builds a runtime per call, gets no reuse.
-fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
-    static CLIENTS: OnceLock<Mutex<HashMap<Option<Duration>, Client>>> = OnceLock::new();
-    let mut clients = CLIENTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(client) = clients.get(&timeout) {
+fn shared_client() -> Result<Client, S3Error> {
+    static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+    let mut shared = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = shared.as_ref() {
         return Ok(client.clone());
     }
-    let client = build_client(
-        Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT),
-        timeout,
-    )?;
-    clients.insert(timeout, client.clone());
+    let client = build_client(Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT))?;
+    *shared = Some(client.clone());
     Ok(client)
 }
 
-fn build_client(
-    mut client_builder: reqwest::ClientBuilder,
-    timeout: Option<Duration>,
-) -> Result<Client, S3Error> {
-    if let Some(timeout) = timeout {
-        client_builder = client_builder.timeout(timeout)
-    }
-
+fn build_client(mut client_builder: reqwest::ClientBuilder) -> Result<Client, S3Error> {
     if cfg!(feature = "no-verify-ssl") {
         cfg_if::cfg_if! {
             if #[cfg(feature = "tokio-native-tls")]
@@ -89,9 +75,8 @@ fn build_client(
     Ok(client_builder.build()?)
 }
 
-/// The server closed a pooled connection before answering, which the idle timeout cannot
-/// rule out. Resending once is safe: a duplicate InitiateMultipartUpload only leaves an empty
-/// upload behind, and every other request sent here is idempotent.
+/// The server closed a pooled connection before answering, which the idle timeout cannot rule
+/// out. The request may still have been processed, so only an idempotent one can be resent.
 fn closed_before_response(error: &reqwest::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(e) = source {
@@ -101,6 +86,18 @@ fn closed_before_response(error: &reqwest::Error) -> bool {
         source = e.source();
     }
     false
+}
+
+/// Whether S3 answers a second copy of the request the same way as the first.
+fn is_idempotent(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::InitiateMultipartUpload { .. }
+            | Command::CompleteMultipartUpload { .. }
+            | Command::AbortMultipartUpload { .. }
+            | Command::CreateBucket { .. }
+            | Command::DeleteBucket
+    )
 }
 
 // Temporary structure for making a request
@@ -140,7 +137,7 @@ impl<'a> Request for Reqwest<'a> {
             Err(e) => return Err(e),
         };
 
-        let client = client(self.bucket.request_timeout)?;
+        let client = client()?;
 
         let method = match self.command.http_verb() {
             HttpMethod::Delete => reqwest::Method::DELETE,
@@ -152,17 +149,22 @@ impl<'a> Request for Reqwest<'a> {
 
         let url = self.url();
         let body = hyper::body::Bytes::from(self.request_body());
-        // Only a pooled connection can be closed before the request goes out.
-        let mut retried = !http_client_reuse();
+        // The timeout bounds the whole call, a resend included.
+        let deadline = self.bucket.request_timeout.map(|t| Instant::now() + t);
+        // Only a pooled connection can be closed before the response arrives.
+        let mut may_resend = http_client_reuse() && is_idempotent(&self.command);
         let response = loop {
-            let request = client
+            let mut request = client
                 .request(method.clone(), url.as_str())
                 .headers(headers.clone())
                 .body(body.clone());
+            if let Some(deadline) = deadline {
+                request = request.timeout(deadline.saturating_duration_since(Instant::now()));
+            }
             match request.send().await {
-                Err(e) if !retried && closed_before_response(&e) => {
+                Err(e) if may_resend && closed_before_response(&e) => {
                     log::debug!("Retrying {} {} on a closed pooled connection", method, url);
-                    retried = true;
+                    may_resend = false;
                 }
                 result => break result?,
             }

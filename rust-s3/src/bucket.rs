@@ -1058,107 +1058,95 @@ impl Bucket {
         s3_path: &str,
         content_type: &str,
     ) -> Result<u16, S3Error> {
+        let first_chunk = crate::utils::read_chunk(reader)?;
+        if first_chunk.len() < CHUNK_SIZE {
+            let response_data = self.put_object(s3_path, first_chunk.as_slice())?;
+            if response_data.status_code() >= 300 {
+                return Err(error_from_response_data(response_data)?);
+            }
+            return Ok(response_data.status_code());
+        }
+
         let command = Command::InitiateMultipartUpload { content_type };
         let request = RequestImpl::new(self, s3_path, command);
         let response_data = request.response_data(false)?;
         if response_data.status_code() >= 300 {
             return Err(error_from_response_data(response_data)?);
         }
+
         let msg: InitiateMultipartUploadResponse =
             serde_xml::from_str(std::str::from_utf8(response_data.bytes())?)?;
-
         let path = msg.key;
-        let upload_id = &msg.upload_id;
+        let upload_id = msg.upload_id;
 
-        let mut part_number: u32 = 0;
-        let mut etags = Vec::new();
-        loop {
-            let chunk = crate::utils::read_chunk(reader)?;
-
-            if chunk.len() < CHUNK_SIZE {
-                if part_number == 0 {
-                    // Files is not big enough for multipart upload, going with regular put_object
-                    self.abort_upload(&path, upload_id)?;
-
-                    self.put_object(s3_path, chunk.as_slice())?;
-                } else {
-                    part_number += 1;
-                    let command = Command::PutObject {
-                        // part_number,
-                        content: &chunk,
-                        multipart: Some(Multipart::new(part_number, upload_id)), // upload_id: &msg.upload_id,
-                        content_type,
-                    };
-                    let request = RequestImpl::new(self, &path, command);
-                    let response_data = request.response_data(true)?;
-                    if !(200..300).contains(&response_data.status_code()) {
-                        // if chunk upload failed - abort the upload
-                        match self.abort_upload(&path, upload_id) {
-                            Ok(_) => {
-                                return Err(error_from_response_data(response_data)?);
-                            }
-                            Err(error) => {
-                                return Err(error);
-                            }
-                        }
-                    }
-
-                    let etag = std::str::from_utf8(response_data.bytes())?;
-                    etags.push(etag.to_string());
-                    let inner_data = etags
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, x)| Part {
-                            etag: x,
-                            part_number: i as u32 + 1,
-                        })
-                        .collect::<Vec<Part>>();
-                    let data = CompleteMultipartUploadData { parts: inner_data };
-                    let complete = Command::CompleteMultipartUpload {
-                        upload_id: &msg.upload_id,
-                        data,
-                    };
-                    let complete_request = RequestImpl::new(self, &path, complete);
-                    let complete_response = complete_request.response_data(false)?;
-                    if complete_multipart_upload_failed(&complete_response) {
-                        if let Err(e) = self.abort_upload(&path, upload_id) {
-                            log::warn!(
-                                "Failed to abort multipart upload {} of {}: {}",
-                                upload_id,
-                                path,
-                                e
-                            );
-                        }
-                        return Err(error_from_response_data(complete_response)?);
-                    }
-                }
-                break;
-            } else {
-                part_number += 1;
-                let command = Command::PutObject {
-                    content: &chunk,
-                    multipart: Some(Multipart::new(part_number, upload_id)),
-                    content_type,
-                };
-                let request = RequestImpl::new(self, &path, command);
-                let response_data = request.response_data(true)?;
-                if !(200..300).contains(&response_data.status_code()) {
-                    // if chunk upload failed - abort the upload
-                    match self.abort_upload(&path, upload_id) {
-                        Ok(_) => {
-                            return Err(error_from_response_data(response_data)?);
-                        }
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    }
-                }
-
-                let etag = std::str::from_utf8(response_data.bytes())?;
-                etags.push(etag.to_string());
+        let result =
+            self.upload_parts_and_complete(reader, &path, &upload_id, first_chunk, content_type);
+        if result.is_err() {
+            if let Err(e) = self.abort_upload(&path, &upload_id) {
+                log::warn!(
+                    "Failed to abort multipart upload {} of {}: {}",
+                    upload_id,
+                    path,
+                    e
+                );
             }
         }
-        Ok(response_data.status_code())
+        result
+    }
+
+    #[maybe_async::sync_impl]
+    fn upload_parts_and_complete<R: Read>(
+        &self,
+        reader: &mut R,
+        path: &str,
+        upload_id: &str,
+        first_chunk: Vec<u8>,
+        content_type: &str,
+    ) -> Result<u16, S3Error> {
+        let mut part_number: u32 = 0;
+        let mut etags = Vec::new();
+
+        let mut chunk = first_chunk;
+        loop {
+            part_number += 1;
+            let command = Command::PutObject {
+                content: &chunk,
+                multipart: Some(Multipart::new(part_number, upload_id)),
+                content_type,
+            };
+            let request = RequestImpl::new(self, path, command);
+            let response_data = request.response_data(true)?;
+            if !(200..300).contains(&response_data.status_code()) {
+                return Err(error_from_response_data(response_data)?);
+            }
+
+            let etag = std::str::from_utf8(response_data.bytes())?;
+            etags.push(etag.to_string());
+
+            if chunk.len() < CHUNK_SIZE {
+                break;
+            }
+
+            chunk = crate::utils::read_chunk(reader)?
+        }
+
+        let inner_data = etags
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| Part {
+                etag: x,
+                part_number: i as u32 + 1,
+            })
+            .collect::<Vec<Part>>();
+        let data = CompleteMultipartUploadData { parts: inner_data };
+        let complete = Command::CompleteMultipartUpload { upload_id, data };
+        let complete_request = RequestImpl::new(self, path, complete);
+        let complete_response = complete_request.response_data(false)?;
+        if complete_multipart_upload_failed(&complete_response) {
+            return Err(error_from_response_data(complete_response)?);
+        }
+
+        Ok(complete_response.status_code())
     }
 
     /// Get Bucket location.
