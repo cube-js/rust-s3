@@ -12,6 +12,7 @@ use crate::error::S3Error;
 use crate::request_trait::{Request, ResponseData};
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio_stream::StreamExt;
@@ -20,9 +21,28 @@ use tokio_stream::StreamExt;
 /// request from being sent on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// One pooled client per request timeout, so requests reuse connections instead of each opening
-/// a new TCP + TLS connection. The pool is tied to the tokio runtime that opened a connection, so
-/// the `blocking` API, which builds a runtime per call, gets no reuse.
+static REUSE_HTTP_CLIENT: AtomicBool = AtomicBool::new(false);
+
+/// Makes every request of the process share pooled connections instead of opening a new TCP +
+/// TLS connection each. Off by default.
+pub fn set_http_client_reuse(enabled: bool) {
+    REUSE_HTTP_CLIENT.store(enabled, Ordering::Relaxed);
+}
+
+fn http_client_reuse() -> bool {
+    REUSE_HTTP_CLIENT.load(Ordering::Relaxed)
+}
+
+fn client(timeout: Option<Duration>) -> Result<Client, S3Error> {
+    if http_client_reuse() {
+        shared_client(timeout)
+    } else {
+        build_client(Client::builder(), timeout)
+    }
+}
+
+/// One pooled client per request timeout. The pool is tied to the tokio runtime that opened a
+/// connection, so the `blocking` API, which builds a runtime per call, gets no reuse.
 fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
     static CLIENTS: OnceLock<Mutex<HashMap<Option<Duration>, Client>>> = OnceLock::new();
     let mut clients = CLIENTS
@@ -32,8 +52,18 @@ fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
     if let Some(client) = clients.get(&timeout) {
         return Ok(client.clone());
     }
+    let client = build_client(
+        Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT),
+        timeout,
+    )?;
+    clients.insert(timeout, client.clone());
+    Ok(client)
+}
 
-    let mut client_builder = Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT);
+fn build_client(
+    mut client_builder: reqwest::ClientBuilder,
+    timeout: Option<Duration>,
+) -> Result<Client, S3Error> {
     if let Some(timeout) = timeout {
         client_builder = client_builder.timeout(timeout)
     }
@@ -56,9 +86,7 @@ fn shared_client(timeout: Option<Duration>) -> Result<Client, S3Error> {
         }
     }
 
-    let client = client_builder.build()?;
-    clients.insert(timeout, client.clone());
-    Ok(client)
+    Ok(client_builder.build()?)
 }
 
 /// The server closed a pooled connection before answering, which the idle timeout cannot
@@ -112,7 +140,7 @@ impl<'a> Request for Reqwest<'a> {
             Err(e) => return Err(e),
         };
 
-        let client = shared_client(self.bucket.request_timeout)?;
+        let client = client(self.bucket.request_timeout)?;
 
         let method = match self.command.http_verb() {
             HttpMethod::Delete => reqwest::Method::DELETE,
@@ -124,7 +152,8 @@ impl<'a> Request for Reqwest<'a> {
 
         let url = self.url();
         let body = hyper::body::Bytes::from(self.request_body());
-        let mut retried = false;
+        // Only a pooled connection can be closed before the request goes out.
+        let mut retried = !http_client_reuse();
         let response = loop {
             let request = client
                 .request(method.clone(), url.as_str())
