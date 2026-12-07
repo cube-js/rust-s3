@@ -149,8 +149,12 @@ impl<'a> Request for Reqwest<'a> {
 
         let url = self.url();
         let body = hyper::body::Bytes::from(self.request_body());
-        // The timeout bounds the whole call, a resend included.
-        let deadline = self.bucket.request_timeout.map(|t| Instant::now() + t);
+        // The timeout bounds the whole call, a resend included. A timeout too large for an
+        // Instant means no deadline.
+        let deadline = self
+            .bucket
+            .request_timeout
+            .and_then(|t| Instant::now().checked_add(t));
         // Only a pooled connection can be closed before the response arrives.
         let mut may_resend = http_client_reuse() && is_idempotent(&self.command);
         let response = loop {
