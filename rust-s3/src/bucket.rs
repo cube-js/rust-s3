@@ -100,17 +100,18 @@ pub struct Bucket {
     listobjects_v2: bool,
 }
 
-/// S3 can answer CompleteMultipartUpload with 200 and an `<Error>` body, so the status alone does
-/// not prove the object was assembled.
+// S3 can answer CompleteMultipartUpload with 200 and an `<Error>` body, so the status alone does
+// not prove the object was assembled.
 fn complete_multipart_upload_failed(response_data: &ResponseData) -> bool {
     response_data.status_code() >= 300
         || std::str::from_utf8(response_data.bytes()).map_or(false, |body| body.contains("<Error>"))
 }
 
-/// Only a 4xx answer proves an upload can never complete: after a timeout, a 5xx or an `<Error>`
-/// body S3 may still be assembling the object.
+// Only a non-transient 4xx proves an upload can never complete: after a timeout, a 5xx, a 408,
+// a 429 or an `<Error>` body the completion may still succeed.
 fn completion_rejected(error: &S3Error) -> bool {
-    matches!(error, S3Error::Http(status, _) if (400..500).contains(status))
+    matches!(error, S3Error::Http(status, _)
+        if (400..500).contains(status) && !matches!(status, 408 | 429))
 }
 
 fn validate_expiry(expiry_secs: u32) -> Result<(), S3Error> {
@@ -1099,8 +1100,8 @@ impl Bucket {
         }
     }
 
-    /// Completes the upload, aborting it when it can never complete. An unfinished upload keeps
-    /// its parts stored (and billed) until it is aborted.
+    // Completes the upload, aborting it when it can never complete. An unfinished upload keeps
+    // its parts stored (and billed) until it is aborted.
     #[maybe_async::maybe_async]
     async fn complete_or_abort_upload(
         &self,
@@ -2033,6 +2034,8 @@ mod test {
 
         assert!(completion_rejected(&S3Error::Http(400, String::new())));
         assert!(completion_rejected(&S3Error::Http(404, String::new())));
+        assert!(!completion_rejected(&S3Error::Http(408, String::new())));
+        assert!(!completion_rejected(&S3Error::Http(429, String::new())));
         assert!(!completion_rejected(&S3Error::Http(200, String::new())));
         assert!(!completion_rejected(&S3Error::Http(503, String::new())));
         assert!(!completion_rejected(&S3Error::MaxExpiry(0)));

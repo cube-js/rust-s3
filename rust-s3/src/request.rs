@@ -16,16 +16,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_stream::StreamExt;
 
-/// S3 closes idle keep-alive connections after about 20 seconds; dropping them earlier keeps a
-/// request from being sent on a connection the server is closing.
+// S3 closes idle keep-alive connections after about 20 seconds; dropping them earlier keeps a
+// request from being sent on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 static REUSE_HTTP_CLIENT: AtomicBool = AtomicBool::new(false);
 
-/// Makes every request of the process share pooled connections instead of opening a new TCP +
-/// TLS connection each. Off by default. A pooled connection is driven by the tokio runtime that
-/// opened it, so enable this only when all requests run on one long-lived runtime: with the
-/// `blocking` API or concurrent runtimes a request fails once the other runtime shuts down.
+/// Makes every request of the process share pooled connections. Off by default. Enable it only
+/// when all requests run on one long-lived tokio runtime: a pooled connection fails once the
+/// runtime that opened it shuts down, as with the `blocking` API.
 pub fn set_http_client_reuse(enabled: bool) {
     REUSE_HTTP_CLIENT.store(enabled, Ordering::Relaxed);
 }
@@ -75,20 +74,31 @@ fn build_client(mut client_builder: reqwest::ClientBuilder) -> Result<Client, S3
     Ok(client_builder.build()?)
 }
 
-/// The server closed a pooled connection before answering, which the idle timeout cannot rule
-/// out. The request may still have been processed, so only an idempotent one can be resent.
-fn closed_before_response(error: &reqwest::Error) -> bool {
+// The server dropped the connection before answering: it closed it before the response or reset
+// it while the request was written, which the idle timeout cannot rule out on a pooled one.
+fn connection_dropped(error: &reqwest::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(e) = source {
         if let Some(e) = e.downcast_ref::<hyper::Error>() {
-            return e.is_incomplete_message();
+            if e.is_incomplete_message() {
+                return true;
+            }
+        }
+        if let Some(e) = e.downcast_ref::<std::io::Error>() {
+            return matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            );
         }
         source = e.source();
     }
     false
 }
 
-/// Whether S3 answers a second copy of the request the same way as the first.
+// Whether S3 answers a second copy of the request the same way as the first; a dropped request
+// may still have been processed, so only these are resent.
 fn is_idempotent(command: &Command) -> bool {
     !matches!(
         command,
@@ -155,7 +165,7 @@ impl<'a> Request for Reqwest<'a> {
             .bucket
             .request_timeout
             .and_then(|t| Instant::now().checked_add(t));
-        // Only a pooled connection can be closed before the response arrives.
+        // Resent only in reuse mode, where a pooled connection may be one the server closed.
         let mut may_resend = http_client_reuse() && is_idempotent(&self.command);
         let response = loop {
             let mut request = client
@@ -166,7 +176,7 @@ impl<'a> Request for Reqwest<'a> {
                 request = request.timeout(deadline.saturating_duration_since(Instant::now()));
             }
             match request.send().await {
-                Err(e) if may_resend && closed_before_response(&e) => {
+                Err(e) if may_resend && connection_dropped(&e) => {
                     log::debug!("Retrying {} {} on a closed pooled connection", method, url);
                     may_resend = false;
                 }
