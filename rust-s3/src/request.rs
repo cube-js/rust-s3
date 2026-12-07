@@ -11,7 +11,104 @@ use crate::command::HttpMethod;
 use crate::error::S3Error;
 use crate::request_trait::{Request, ResponseData};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio_stream::StreamExt;
+
+// S3 closes idle keep-alive connections after about 20 seconds; dropping them earlier keeps a
+// request from being sent on a connection the server is closing.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+static REUSE_HTTP_CLIENT: AtomicBool = AtomicBool::new(false);
+
+/// Makes every request of the process share pooled connections. Off by default. Enable it only
+/// when all requests run on one long-lived tokio runtime: a pooled connection fails once the
+/// runtime that opened it shuts down, as with the `blocking` API.
+pub fn set_http_client_reuse(enabled: bool) {
+    REUSE_HTTP_CLIENT.store(enabled, Ordering::Relaxed);
+}
+
+fn http_client_reuse() -> bool {
+    REUSE_HTTP_CLIENT.load(Ordering::Relaxed)
+}
+
+fn client() -> Result<Client, S3Error> {
+    if http_client_reuse() {
+        shared_client()
+    } else {
+        build_client(Client::builder())
+    }
+}
+
+fn shared_client() -> Result<Client, S3Error> {
+    static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+    let mut shared = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = shared.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = build_client(Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT))?;
+    *shared = Some(client.clone());
+    Ok(client)
+}
+
+fn build_client(mut client_builder: reqwest::ClientBuilder) -> Result<Client, S3Error> {
+    if cfg!(feature = "no-verify-ssl") {
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "tokio-native-tls")]
+            {
+                client_builder = client_builder.danger_accept_invalid_hostnames(true);
+            }
+
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(any(feature = "tokio-native-tls", feature = "tokio-rustls-tls"))]
+            {
+                client_builder = client_builder.danger_accept_invalid_certs(true);
+            }
+
+        }
+    }
+
+    Ok(client_builder.build()?)
+}
+
+// The server dropped the connection before answering: it closed it before the response or reset
+// it while the request was written, which the idle timeout cannot rule out on a pooled one.
+fn connection_dropped(error: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = source {
+        if let Some(e) = e.downcast_ref::<hyper::Error>() {
+            if e.is_incomplete_message() {
+                return true;
+            }
+        }
+        if let Some(e) = e.downcast_ref::<std::io::Error>() {
+            return matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            );
+        }
+        source = e.source();
+    }
+    false
+}
+
+// Whether S3 answers a second copy of the request the same way as the first; a dropped request
+// may still have been processed, so only these are resent.
+fn is_idempotent(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::InitiateMultipartUpload { .. }
+            | Command::CompleteMultipartUpload { .. }
+            | Command::AbortMultipartUpload { .. }
+            | Command::CreateBucket { .. }
+            | Command::DeleteBucket
+    )
+}
 
 // Temporary structure for making a request
 pub struct Reqwest<'a> {
@@ -50,30 +147,7 @@ impl<'a> Request for Reqwest<'a> {
             Err(e) => return Err(e),
         };
 
-        let mut client_builder = Client::builder();
-        if let Some(timeout) = self.bucket.request_timeout {
-            client_builder = client_builder.timeout(timeout)
-        }
-
-        if cfg!(feature = "no-verify-ssl") {
-            cfg_if::cfg_if! {
-                if #[cfg(feature = "tokio-native-tls")]
-                {
-                    client_builder = client_builder.danger_accept_invalid_hostnames(true);
-                }
-
-            }
-
-            cfg_if::cfg_if! {
-                if #[cfg(any(feature = "tokio-native-tls", feature = "tokio-rustls-tls"))]
-                {
-                    client_builder = client_builder.danger_accept_invalid_certs(true);
-                }
-
-            }
-        }
-
-        let client = client_builder.build()?;
+        let client = client()?;
 
         let method = match self.command.http_verb() {
             HttpMethod::Delete => reqwest::Method::DELETE,
@@ -83,12 +157,32 @@ impl<'a> Request for Reqwest<'a> {
             HttpMethod::Head => reqwest::Method::HEAD,
         };
 
-        let request = client
-            .request(method, self.url().as_str())
-            .headers(headers)
-            .body(self.request_body());
-
-        let response = request.send().await?;
+        let url = self.url();
+        let body = hyper::body::Bytes::from(self.request_body());
+        // The timeout bounds the whole call, a resend included. A timeout too large for an
+        // Instant means no deadline.
+        let deadline = self
+            .bucket
+            .request_timeout
+            .and_then(|t| Instant::now().checked_add(t));
+        // Resent only in reuse mode, where a pooled connection may be one the server closed.
+        let mut may_resend = http_client_reuse() && is_idempotent(&self.command);
+        let response = loop {
+            let mut request = client
+                .request(method.clone(), url.as_str())
+                .headers(headers.clone())
+                .body(body.clone());
+            if let Some(deadline) = deadline {
+                request = request.timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            match request.send().await {
+                Err(e) if may_resend && connection_dropped(&e) => {
+                    log::debug!("Retrying {} {} on a closed pooled connection", method, url);
+                    may_resend = false;
+                }
+                result => break result?,
+            }
+        };
 
         if cfg!(feature = "fail-on-err") && !response.status().is_success() {
             let status = response.status().as_u16();

@@ -100,6 +100,20 @@ pub struct Bucket {
     listobjects_v2: bool,
 }
 
+// S3 can answer CompleteMultipartUpload with 200 and an `<Error>` body, so the status alone does
+// not prove the object was assembled.
+fn complete_multipart_upload_failed(response_data: &ResponseData) -> bool {
+    response_data.status_code() >= 300
+        || std::str::from_utf8(response_data.bytes()).map_or(false, |body| body.contains("<Error>"))
+}
+
+// Only a non-transient 4xx proves an upload can never complete: after a timeout, a 5xx, a 408,
+// a 429 or an `<Error>` body the completion may still succeed.
+fn completion_rejected(error: &S3Error) -> bool {
+    matches!(error, S3Error::Http(status, _)
+        if (400..500).contains(status) && !matches!(status, 408 | 429))
+}
+
 fn validate_expiry(expiry_secs: u32) -> Result<(), S3Error> {
     if 604800 < expiry_secs {
         return Err(S3Error::MaxExpiry(expiry_secs));
@@ -951,7 +965,9 @@ impl Bucket {
         // Otherwise perform a multi-part upload.
         let first_chunk = crate::utils::read_chunk(reader).await?;
         if first_chunk.len() < CHUNK_SIZE {
-            let response_data = self.put_object(s3_path, first_chunk.as_slice()).await?;
+            let response_data = self
+                .put_object_with_content_type(s3_path, first_chunk.as_slice(), content_type)
+                .await?;
             if response_data.status_code() >= 300 {
                 return Err(error_from_response_data(response_data)?);
             }
@@ -968,66 +984,50 @@ impl Bucket {
         let msg: InitiateMultipartUploadResponse =
             serde_xml::from_str(std::str::from_utf8(response_data.bytes())?)?;
         let path = msg.key;
-        let upload_id = &msg.upload_id;
+        let upload_id = msg.upload_id;
 
+        let etags = self
+            .upload_parts(reader, &path, &upload_id, first_chunk, content_type)
+            .await;
+        self.complete_or_abort_upload(&path, &upload_id, etags)
+            .await
+    }
+
+    #[maybe_async::async_impl]
+    async fn upload_parts<R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut R,
+        path: &str,
+        upload_id: &str,
+        first_chunk: Vec<u8>,
+        content_type: &str,
+    ) -> Result<Vec<String>, S3Error> {
         let mut part_number: u32 = 0;
         let mut etags = Vec::new();
 
         let mut chunk = first_chunk;
         loop {
-            // Upload this chunk
             part_number += 1;
             let command = Command::PutObject {
-                // part_number,
                 content: &chunk,
-                multipart: Some(Multipart::new(part_number, upload_id)), // upload_id: &msg.upload_id,
+                multipart: Some(Multipart::new(part_number, upload_id)),
                 content_type,
             };
-            let request = RequestImpl::new(self, &path, command);
+            let request = RequestImpl::new(self, path, command);
             let response_data = request.response_data(true).await?;
-
             if !(200..300).contains(&response_data.status_code()) {
-                // if chunk upload failed - abort the upload
-                match self.abort_upload(&path, upload_id).await {
-                    Ok(_) => {
-                        return Err(error_from_response_data(response_data)?);
-                    }
-                    Err(error) => {
-                        return Err(error);
-                    }
-                }
+                return Err(error_from_response_data(response_data)?);
             }
 
             let etag = std::str::from_utf8(response_data.bytes())?;
             etags.push(etag.to_string());
 
             if chunk.len() < CHUNK_SIZE {
-                break;
+                return Ok(etags);
             }
 
             chunk = crate::utils::read_chunk(reader).await?
         }
-
-        // Finish the upload
-        let inner_data = etags
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(i, x)| Part {
-                etag: x,
-                part_number: i as u32 + 1,
-            })
-            .collect::<Vec<Part>>();
-        let data = CompleteMultipartUploadData { parts: inner_data };
-        let complete = Command::CompleteMultipartUpload {
-            upload_id: &msg.upload_id,
-            data,
-        };
-        let complete_request = RequestImpl::new(self, &path, complete);
-        let _respose_data = complete_request.response_data(false).await?;
-        // let response = std::str::from_utf8(data.as_slice())?;
-
-        Ok(response_data.status_code())
     }
 
     #[maybe_async::sync_impl]
@@ -1037,97 +1037,121 @@ impl Bucket {
         s3_path: &str,
         content_type: &str,
     ) -> Result<u16, S3Error> {
+        let first_chunk = crate::utils::read_chunk(reader)?;
+        if first_chunk.len() < CHUNK_SIZE {
+            let response_data =
+                self.put_object_with_content_type(s3_path, first_chunk.as_slice(), content_type)?;
+            if response_data.status_code() >= 300 {
+                return Err(error_from_response_data(response_data)?);
+            }
+            return Ok(response_data.status_code());
+        }
+
         let command = Command::InitiateMultipartUpload { content_type };
         let request = RequestImpl::new(self, s3_path, command);
         let response_data = request.response_data(false)?;
         if response_data.status_code() >= 300 {
             return Err(error_from_response_data(response_data)?);
         }
+
         let msg: InitiateMultipartUploadResponse =
             serde_xml::from_str(std::str::from_utf8(response_data.bytes())?)?;
-
         let path = msg.key;
-        let upload_id = &msg.upload_id;
+        let upload_id = msg.upload_id;
 
+        let etags = self.upload_parts(reader, &path, &upload_id, first_chunk, content_type);
+        self.complete_or_abort_upload(&path, &upload_id, etags)
+    }
+
+    #[maybe_async::sync_impl]
+    fn upload_parts<R: Read>(
+        &self,
+        reader: &mut R,
+        path: &str,
+        upload_id: &str,
+        first_chunk: Vec<u8>,
+        content_type: &str,
+    ) -> Result<Vec<String>, S3Error> {
         let mut part_number: u32 = 0;
         let mut etags = Vec::new();
+
+        let mut chunk = first_chunk;
         loop {
-            let chunk = crate::utils::read_chunk(reader)?;
+            part_number += 1;
+            let command = Command::PutObject {
+                content: &chunk,
+                multipart: Some(Multipart::new(part_number, upload_id)),
+                content_type,
+            };
+            let request = RequestImpl::new(self, path, command);
+            let response_data = request.response_data(true)?;
+            if !(200..300).contains(&response_data.status_code()) {
+                return Err(error_from_response_data(response_data)?);
+            }
+
+            let etag = std::str::from_utf8(response_data.bytes())?;
+            etags.push(etag.to_string());
 
             if chunk.len() < CHUNK_SIZE {
-                if part_number == 0 {
-                    // Files is not big enough for multipart upload, going with regular put_object
-                    self.abort_upload(&path, upload_id)?;
+                return Ok(etags);
+            }
 
-                    self.put_object(s3_path, chunk.as_slice())?;
-                } else {
-                    part_number += 1;
-                    let command = Command::PutObject {
-                        // part_number,
-                        content: &chunk,
-                        multipart: Some(Multipart::new(part_number, upload_id)), // upload_id: &msg.upload_id,
-                        content_type,
-                    };
-                    let request = RequestImpl::new(self, &path, command);
-                    let response_data = request.response_data(true)?;
-                    if !(200..300).contains(&response_data.status_code()) {
-                        // if chunk upload failed - abort the upload
-                        match self.abort_upload(&path, upload_id) {
-                            Ok(_) => {
-                                return Err(error_from_response_data(response_data)?);
-                            }
-                            Err(error) => {
-                                return Err(error);
-                            }
-                        }
-                    }
+            chunk = crate::utils::read_chunk(reader)?
+        }
+    }
 
-                    let etag = std::str::from_utf8(response_data.bytes())?;
-                    etags.push(etag.to_string());
-                    let inner_data = etags
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, x)| Part {
-                            etag: x,
-                            part_number: i as u32 + 1,
-                        })
-                        .collect::<Vec<Part>>();
-                    let data = CompleteMultipartUploadData { parts: inner_data };
-                    let complete = Command::CompleteMultipartUpload {
-                        upload_id: &msg.upload_id,
-                        data,
-                    };
-                    let complete_request = RequestImpl::new(self, &path, complete);
-                    let _response_data = complete_request.response_data(false)?;
-                    // let response = std::str::from_utf8(data.as_slice())?;
-                }
-                break;
-            } else {
-                part_number += 1;
-                let command = Command::PutObject {
-                    content: &chunk,
-                    multipart: Some(Multipart::new(part_number, upload_id)),
-                    content_type,
-                };
-                let request = RequestImpl::new(self, &path, command);
-                let response_data = request.response_data(true)?;
-                if !(200..300).contains(&response_data.status_code()) {
-                    // if chunk upload failed - abort the upload
-                    match self.abort_upload(&path, upload_id) {
-                        Ok(_) => {
-                            return Err(error_from_response_data(response_data)?);
-                        }
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    }
-                }
-
-                let etag = std::str::from_utf8(response_data.bytes())?;
-                etags.push(etag.to_string());
+    // Completes the upload, aborting it when it can never complete. An unfinished upload keeps
+    // its parts stored (and billed) until it is aborted.
+    #[maybe_async::maybe_async]
+    async fn complete_or_abort_upload(
+        &self,
+        path: &str,
+        upload_id: &str,
+        etags: Result<Vec<String>, S3Error>,
+    ) -> Result<u16, S3Error> {
+        let result = match etags {
+            Ok(etags) => match self.complete_upload(path, upload_id, etags).await {
+                Err(e) if !completion_rejected(&e) => return Err(e),
+                completion => completion,
+            },
+            Err(e) => Err(e),
+        };
+        if result.is_err() {
+            if let Err(e) = self.abort_upload(path, upload_id).await {
+                log::warn!(
+                    "Failed to abort multipart upload {} of {}: {}",
+                    upload_id,
+                    path,
+                    e
+                );
             }
         }
-        Ok(response_data.status_code())
+        result
+    }
+
+    #[maybe_async::maybe_async]
+    async fn complete_upload(
+        &self,
+        path: &str,
+        upload_id: &str,
+        etags: Vec<String>,
+    ) -> Result<u16, S3Error> {
+        let parts = etags
+            .into_iter()
+            .enumerate()
+            .map(|(i, etag)| Part {
+                etag,
+                part_number: i as u32 + 1,
+            })
+            .collect::<Vec<Part>>();
+        let data = CompleteMultipartUploadData { parts };
+        let complete = Command::CompleteMultipartUpload { upload_id, data };
+        let complete_request = RequestImpl::new(self, path, complete);
+        let complete_response = complete_request.response_data(false).await?;
+        if complete_multipart_upload_failed(&complete_response) {
+            return Err(error_from_response_data(complete_response)?);
+        }
+        Ok(complete_response.status_code())
     }
 
     /// Get Bucket location.
@@ -1976,6 +2000,45 @@ mod test {
 
     fn init() {
         let _ = env_logger::builder().is_test(true).try_init();
+    }
+
+    #[test]
+    fn complete_multipart_upload_failure_is_detected() {
+        use super::complete_multipart_upload_failed;
+        use crate::request_trait::ResponseData;
+
+        let ok = br#"<CompleteMultipartUploadResult><Key>k</Key></CompleteMultipartUploadResult>"#;
+        assert!(!complete_multipart_upload_failed(&ResponseData::new(
+            ok.to_vec(),
+            200
+        )));
+        assert!(complete_multipart_upload_failed(&ResponseData::new(
+            b"<Error><Code>InternalError</Code></Error>".to_vec(),
+            200
+        )));
+        assert!(complete_multipart_upload_failed(&ResponseData::new(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n   \n<Error><Code>InternalError</Code></Error>"
+                .to_vec(),
+            200
+        )));
+        assert!(complete_multipart_upload_failed(&ResponseData::new(
+            Vec::new(),
+            503
+        )));
+    }
+
+    #[test]
+    fn only_a_client_error_rejects_completion() {
+        use super::completion_rejected;
+        use crate::error::S3Error;
+
+        assert!(completion_rejected(&S3Error::Http(400, String::new())));
+        assert!(completion_rejected(&S3Error::Http(404, String::new())));
+        assert!(!completion_rejected(&S3Error::Http(408, String::new())));
+        assert!(!completion_rejected(&S3Error::Http(429, String::new())));
+        assert!(!completion_rejected(&S3Error::Http(200, String::new())));
+        assert!(!completion_rejected(&S3Error::Http(503, String::new())));
+        assert!(!completion_rejected(&S3Error::MaxExpiry(0)));
     }
 
     fn test_aws_credentials() -> Credentials {
