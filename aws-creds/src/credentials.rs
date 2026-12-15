@@ -136,6 +136,30 @@ pub struct ResponseMetadata {
     pub request_id: String,
 }
 
+/// The `<ErrorResponse>` body STS sends instead of a result, e.g. on throttling.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "PascalCase")]
+struct StsErrorResponse {
+    error: StsErrorDetail,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "PascalCase")]
+struct StsErrorDetail {
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+fn sts_error(status: u16, body: &str) -> Option<CredentialsError> {
+    let response = quick_xml::de::from_str::<StsErrorResponse>(body).ok()?;
+    Some(CredentialsError::Sts {
+        status,
+        code: response.error.code,
+        message: response.error.message,
+    })
+}
+
 /// The global request timeout in milliseconds. 0 means no timeout.
 ///
 /// Defaults to 30 seconds.
@@ -229,9 +253,24 @@ impl Credentials {
             ],
         )?;
         let response = http_get(url.as_str())?;
+        let status = response.status().as_u16();
+        let body = response.text()?;
+        Credentials::from_sts_response(status, &body)
+    }
+
+    /// Builds credentials from an STS AssumeRoleWithWebIdentity response. An STS error body
+    /// becomes `CredentialsError::Sts` with its code, not a parse error that hides it.
+    pub fn from_sts_response(status: u16, body: &str) -> Result<Credentials, CredentialsError> {
+        if !(200..300).contains(&status) {
+            return Err(
+                sts_error(status, body).unwrap_or(CredentialsError::UnexpectedStatusCode(status))
+            );
+        }
         let serde_response =
-            quick_xml::de::from_str::<AssumeRoleWithWebIdentityResponse>(&response.text()?)?;
-        // assert!(quick_xml::de::from_str::<AssumeRoleWithWebIdentityResponse>(&response.text()?).unwrap());
+            match quick_xml::de::from_str::<AssumeRoleWithWebIdentityResponse>(body) {
+                Ok(response) => response,
+                Err(e) => return Err(sts_error(status, body).unwrap_or_else(|| e.into())),
+            };
 
         Ok(Credentials {
             access_key: Some(
@@ -501,4 +540,94 @@ fn test_credentials_refresh() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     c.refresh().expect("Could not refresh");
     assert!(c.expiration.is_none())
+}
+
+#[cfg(test)]
+const STS_THROTTLING_RESPONSE: &str = r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <Error>
+    <Type>Sender</Type>
+    <Code>Throttling</Code>
+    <Message>Rate exceeded</Message>
+  </Error>
+  <RequestId>c6104cbe-af31-11e0-8154-cbc7ccf896c7</RequestId>
+</ErrorResponse>"#;
+
+#[cfg(test)]
+#[test]
+fn test_sts_throttling_response_is_an_error_not_a_panic() {
+    let result =
+        std::panic::catch_unwind(|| Credentials::from_sts_response(400, STS_THROTTLING_RESPONSE));
+    let err = result
+        .expect("must not panic")
+        .expect_err("must be an error");
+    let message = err.to_string();
+    assert!(
+        message.contains("Throttling") && message.contains("Rate exceeded"),
+        "the STS error code and message are lost: {}",
+        message
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn test_sts_error_responses_are_classified() {
+    let throttling = Credentials::from_sts_response(400, STS_THROTTLING_RESPONSE).unwrap_err();
+    assert!(
+        matches!(&throttling, CredentialsError::Sts { status: 400, code, .. } if code == "Throttling")
+    );
+    assert!(throttling.is_transient());
+
+    let invalid_token = Credentials::from_sts_response(
+        400,
+        r#"<ErrorResponse><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code>
+        <Message>No OpenIDConnect provider found</Message></Error><RequestId>1</RequestId></ErrorResponse>"#,
+    )
+    .unwrap_err();
+    assert!(!invalid_token.is_transient(), "{}", invalid_token);
+
+    // A proxy or load balancer page instead of STS XML.
+    let gateway = Credentials::from_sts_response(502, "<html>Bad Gateway</html>").unwrap_err();
+    assert!(matches!(
+        gateway,
+        CredentialsError::UnexpectedStatusCode(502)
+    ));
+    assert!(gateway.is_transient());
+
+    // Truncated success body.
+    let truncated =
+        Credentials::from_sts_response(200, "<AssumeRoleWithWebIdentityResponse>").unwrap_err();
+    assert!(matches!(truncated, CredentialsError::SerdeXml(_)));
+    assert!(truncated.is_transient());
+}
+
+#[cfg(test)]
+#[test]
+fn test_sts_success_response_is_parsed() {
+    let credentials = Credentials::from_sts_response(
+        200,
+        r#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <SubjectFromWebIdentityToken>system:serviceaccount:ns:sa</SubjectFromWebIdentityToken>
+    <Audience>sts.amazonaws.com</Audience>
+    <AssumedRoleUser>
+      <Arn>arn:aws:sts::123456789012:assumed-role/role/cubestore</Arn>
+      <AssumedRoleId>AROAEXAMPLE:cubestore</AssumedRoleId>
+    </AssumedRoleUser>
+    <Credentials>
+      <SessionToken>token</SessionToken>
+      <SecretAccessKey>secret</SecretAccessKey>
+      <Expiration>2026-12-14T12:00:00Z</Expiration>
+      <AccessKeyId>ASIAEXAMPLE</AccessKeyId>
+    </Credentials>
+    <Provider>arn:aws:iam::123456789012:oidc-provider/example</Provider>
+  </AssumeRoleWithWebIdentityResult>
+  <ResponseMetadata>
+    <RequestId>c6104cbe-af31-11e0-8154-cbc7ccf896c7</RequestId>
+  </ResponseMetadata>
+</AssumeRoleWithWebIdentityResponse>"#,
+    )
+    .unwrap();
+    assert_eq!(credentials.access_key.as_deref(), Some("ASIAEXAMPLE"));
+    assert_eq!(credentials.session_token.as_deref(), Some("token"));
+    assert!(credentials.expiration.is_some());
 }
